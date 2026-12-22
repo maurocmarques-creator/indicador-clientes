@@ -220,6 +220,9 @@ def processar_cliente(cliente, df_tudo, pasta_consolidados, mes_abrev):
     supabase_db.upsert_fretes([_linha_para_frete(r, cliente["id"]) for r in rows])
 
     ultimas = supabase_db.ultima_ocorrencia_por_minuta(cliente["id"])
+    if ultimas is None:
+        log(f"AVISO: {cliente['nome']}: historico de ocorrencias inchado -- nada gravado nele ate a limpeza do banco.")
+        return len(rows), 0
     novas = ad.novas_ocorrencias(rows, ultimas, cliente["id"])
     supabase_db.inserir_ocorrencias(novas)
     log(f"{cliente['nome']}: {len(novas)} ocorrencias novas registradas.")

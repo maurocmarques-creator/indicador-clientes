@@ -41,19 +41,46 @@ def _lotes(lista, tamanho=_LOTE):
         yield lista[i:i + tamanho]
 
 
+_PAGINA = 1000  # o PostgREST corta cada resposta em 1000 linhas
+_MAX_PAGINAS_HIST = 200  # acima disso o historico esta inchado de repetidos (ver ultima_ocorrencia_por_minuta)
+
+
+def _paginas(tabela, params):
+    """Le a tabela de 1000 em 1000. Sem isso o banco devolve so as primeiras
+    1000 linhas e o pipeline acha que o resto nao existe (e grava de novo)."""
+    inicio = 0
+    while True:
+        resp = requests.get(
+            f"{REST_URL}/{tabela}",
+            headers=_headers(),
+            params={**params, "limit": _PAGINA, "offset": inicio},
+            timeout=60,
+        )
+        resp.raise_for_status()
+        linhas = resp.json()
+        yield linhas
+        if len(linhas) < _PAGINA:
+            return
+        inicio += _PAGINA
+
+
 def listar_clientes_todos():
     """Todos os clientes cadastrados, ativos ou nao -- usado pelo
     pipeline pra montar o mapa nomes_portal->cliente completo (inclui
     os ainda pendentes de revisao) antes de decidir quais nomes vindos
-    do Brudam sao realmente novos."""
-    resp = requests.get(
-        f"{REST_URL}/clientes",
-        headers=_headers(),
-        params={"select": "id,nome,nomes_portal,ativo"},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    return resp.json()
+    do Brudam sao realmente novos.
+
+    Cadastros repetidos (mesmos nomes de portal) sao ignorados: vale o
+    ativo e, entre iguais, o mais antigo."""
+    vistos, unicos = set(), []
+    for pagina in _paginas("clientes", {"select": "id,nome,nomes_portal,ativo", "order": "ativo.desc,created_at.asc,id.asc"}):
+        for c in pagina:
+            chaves = {str(n).strip().lower() for n in (c.get("nomes_portal") or []) if str(n).strip()}
+            if chaves and chaves <= vistos:
+                continue
+            vistos |= chaves
+            unicos.append(c)
+    return unicos
 
 
 def criar_cliente_pendente(nome_portal):
@@ -91,21 +118,22 @@ def ultima_ocorrencia_por_minuta(cliente_id):
     """{minuta: descricao} com a ultima ocorrencia ja registrada no
     historico pra cada minuta deste cliente -- usado pra decidir se uma
     ocorrencia nova precisa ser inserida (so insere quando a descricao
-    mudou em relacao a ultima conhecida)."""
-    resp = requests.get(
-        f"{REST_URL}/ocorrencias_historico",
-        headers=_headers(),
-        params={
-            "select": "minuta,descricao,detectado_em",
-            "cliente_id": f"eq.{cliente_id}",
-            "order": "minuta.asc,detectado_em.asc",
-        },
-        timeout=60,
-    )
-    resp.raise_for_status()
+    mudou em relacao a ultima conhecida).
+
+    Devolve None quando o historico do cliente passa de _MAX_PAGINAS_HIST
+    paginas: esta cheio de repetidos e precisa de limpeza no banco antes de
+    receber eventos novos."""
+    params = {
+        "select": "minuta,descricao",
+        "cliente_id": f"eq.{cliente_id}",
+        "order": "minuta.asc,detectado_em.asc,id.asc",
+    }
     ultimas = {}
-    for linha in resp.json():
-        ultimas[linha["minuta"]] = linha["descricao"]  # ordenado por data, a ultima sobrescreve
+    for numero, pagina in enumerate(_paginas("ocorrencias_historico", params), start=1):
+        if numero > _MAX_PAGINAS_HIST:
+            return None
+        for linha in pagina:
+            ultimas[linha["minuta"]] = linha["descricao"]  # ordenado por data, a ultima sobrescreve
     return ultimas
 
 
